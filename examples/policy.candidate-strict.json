@@ -1,0 +1,26 @@
+{
+  "deny_tools": [
+    "raw_shell_exec"
+  ],
+  "temporal_rules": [
+    {
+      "id": "deploy_requires_fresh_tests",
+      "type": "require_prior",
+      "tool": "deploy_service",
+      "actions": ["apply"],
+      "required_tool": "run_tests",
+      "required_actions": ["verify"],
+      "within_s": 300,
+      "mode": "enforce",
+      "per_principal": true
+    },
+    {
+      "id": "deploy_min_cooldown",
+      "type": "cooldown_after",
+      "tool": "deploy_service",
+      "actions": ["apply"],
+      "cooldown_s": 120,
+      "mode": "enforce"
+    }
+  ]
+}

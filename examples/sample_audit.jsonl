@@ -1,0 +1,4 @@
+{"ts": 1764700000.0, "principal": "release-agent", "tool": "run_tests", "action": "verify", "decision": "allow"}
+{"ts": 1764700045.0, "principal": "release-agent", "tool": "deploy_service", "action": "apply", "decision": "allow"}
+{"ts": 1764700090.0, "principal": "release-agent", "tool": "deploy_service", "action": "apply", "decision": "allow"}
+{"ts": 1764700500.0, "principal": "release-agent", "tool": "deploy_service", "action": "apply", "decision": "allow"}

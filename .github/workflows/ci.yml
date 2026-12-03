@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: Python ${{ matrix.python-version }} (pytest + unittest + ruff)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run static lint checks (ruff)
+        run: ruff check src tests
+
+      - name: Execute zero-dependency stdlib unittest suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Execute pytest suite and CLI example smoke check
+        run: |
+          pytest
+          mcp-temporal-guard --validate-policy examples/policy.deploy-safety.json
+          mcp-temporal-guard --replay-policy examples/policy.candidate-strict.json --baseline examples/policy.deploy-safety.json --log examples/sample_audit.jsonl
