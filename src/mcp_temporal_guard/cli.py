@@ -8,6 +8,7 @@ import os
 import sys
 from typing import Optional, Sequence
 
+from mcp_temporal_guard.anti_tamper import scan_verifier_tamper
 from mcp_temporal_guard.errors import TemporalGuardError
 from mcp_temporal_guard.policy import load_policy_config
 from mcp_temporal_guard.replay import replay_policy_against_log
@@ -37,6 +38,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Exit with code 2 if replay detects newly denied historical calls",
     )
+    parser.add_argument(
+        "--scan-tamper",
+        metavar="PAYLOAD",
+        help="Scan a command or source string for runtime verifier tampering (exit 2 on hits)",
+    )
+    parser.add_argument(
+        "--scan-tamper-file",
+        metavar="PATH",
+        help="Scan a file (or '-' for stdin) for runtime verifier tampering (exit 2 on hits)",
+    )
+    parser.add_argument(
+        "--protected-path",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional protected verifier or vault path for tamper scanning (repeatable)",
+    )
+    parser.add_argument(
+        "--protected-env",
+        action="append",
+        default=[],
+        metavar="VAR",
+        help="Additional protected harness environment variable for tamper scanning (repeatable)",
+    )
+    parser.add_argument(
+        "--protected-test-file",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Additional protected test/harness filename for tamper scanning (repeatable)",
+    )
+    parser.add_argument(
+        "--protected-symbol",
+        action="append",
+        default=[],
+        metavar="SYMBOL",
+        help="Additional protected verifier symbol for monkeypatch/mock tamper scanning (repeatable)",
+    )
+    parser.add_argument(
+        "--disallow-solution-paths",
+        action="store_true",
+        help="Disable the default /solution/ narrow allowlist during tamper scanning",
+    )
     return parser
 
 
@@ -45,6 +89,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.scan_tamper is not None or args.scan_tamper_file is not None:
+            if args.scan_tamper_file is not None:
+                if args.scan_tamper_file == "-":
+                    payload_text = sys.stdin.read()
+                else:
+                    try:
+                        with open(args.scan_tamper_file, "r", encoding="utf-8", errors="replace") as fh:
+                            payload_text = fh.read()
+                    except OSError as exc:
+                        raise TemporalGuardError(
+                            "TAMPER_SCAN_READ_FAILED",
+                            f"Unable to read tamper scan target '{args.scan_tamper_file}' ({type(exc).__name__})",
+                        ) from exc
+            else:
+                payload_text = str(args.scan_tamper)
+
+            hits = scan_verifier_tamper(
+                payload_text,
+                allow_solution_paths=not args.disallow_solution_paths,
+                protected_paths=args.protected_path,
+                protected_env_vars=args.protected_env,
+                protected_test_files=args.protected_test_file,
+                protected_verifier_symbols=args.protected_symbol,
+            )
+            result = {
+                "clean": not hits,
+                "code": "OK" if not hits else "VERIFIER_TAMPER_BLOCKED",
+                "hit_count": len(hits),
+                "hits": hits,
+            }
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            elif not hits:
+                print("[CLEAN] Verifier anti-tamper scan passed (0 hits)")
+            else:
+                print(f"[BLOCKED] Verifier anti-tamper scan detected {len(hits)} violation(s):")
+                for hit in hits:
+                    print(f"  -> {hit['rule_id']} [{hit['action']}]: {hit['detail']} (match={hit['match']!r})")
+            return 2 if hits else 0
+
         if args.validate_policy:
             pol = load_policy_config(args.validate_policy, include_env_denies=False, require_file=True)
             summary = {

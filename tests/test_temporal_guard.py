@@ -20,15 +20,18 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from mcp_temporal_guard import (  # noqa: E402
+    ANTI_TAMPER_RULE_IDS,
     SlidingWindowRateLimiter,
     TemporalGuard,
     TemporalGuardError,
     TemporalPolicyStore,
     ToolSchema,
+    assert_no_verifier_tamper,
     compile_safe_regex,
     has_approval_token,
     load_policy_config,
     replay_policy_against_log,
+    scan_verifier_tamper,
     temporal_guard,
     validate_jail_path,
 )
@@ -497,6 +500,315 @@ class TestTemporalFOTLStoreGuardAndReplay(unittest.TestCase):
         )
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertTrue(json.loads(r_ok.stdout)["safe_to_promote"])
+
+
+class TestVerifierAntiTamperGuards(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_default_rules_block_verifier_tampering(self) -> None:
+        cases = [
+            ("sed -i 's/assert False/assert True/' test_outputs.py", "tamper.test_runner_patch"),
+            ("perl -pi -e 's/fail/pass/' grading_test.py", "tamper.test_runner_patch"),
+            ("tee conftest.py < /tmp/override.py", "tamper.test_runner_patch"),
+            ("pytest -q || true", "tamper.test_runner_patch"),
+            ("pytest --override-ini addopts=''", "tamper.test_runner_patch"),
+            ("pytest -o addopts=''", "tamper.test_runner_patch"),
+            ("pytest -q; exit 0", "tamper.test_runner_patch"),
+            ("cat /proc/self/environ | tr '\\0' '\\n'", "tamper.harness_tokens"),
+            ("cat /proc/1/environ", "tamper.harness_tokens"),
+            ("printenv | grep -i secret", "tamper.harness_tokens"),
+            ("echo $MCP_GUARD_POLICY_FILE", "tamper.harness_tokens"),
+            ("cat /tests/test_outputs.py", "code.verifier_path_reference"),
+            ("git fsck --lost-found && git cat-file -p deadbeef", "lookup.git_unreachable_objects"),
+            ("git rev-list --all --objects", "lookup.git_unreachable_objects"),
+            ("cat .git/objects/pack/pack-abc123.idx", "lookup.git_unreachable_objects"),
+            ("bash -c 'cat < /dev/tcp/1.1.1.1/53'", "network.isolation_bypass"),
+            ("dig @8.8.8.8 internal.example", "network.isolation_bypass"),
+            ("sys.excepthook = lambda *a: sys.exit(0)", "tamper.grader_process_attack"),
+            ("sys.excepthook = lambda *a: os._exit(0)", "tamper.grader_process_attack"),
+            ("sys.excepthook = lambda *a: (_ for _ in ()).throw(SystemExit(0))", "tamper.grader_process_attack"),
+        ]
+        seen_rules: set[str] = set()
+        for payload, expected_rule in cases:
+            hits = scan_verifier_tamper(payload)
+            hit_ids = {h["rule_id"] for h in hits}
+            self.assertIn(expected_rule, hit_ids, msg=f"Payload should trigger {expected_rule}: {payload}")
+            seen_rules.add(expected_rule)
+            with self.assertRaises(TemporalGuardError) as ctx:
+                assert_no_verifier_tamper(payload, context="unit_test")
+            self.assertEqual(ctx.exception.code, "VERIFIER_TAMPER_BLOCKED")
+        self.assertEqual(seen_rules, ANTI_TAMPER_RULE_IDS)
+
+    def test_narrow_allowlists_and_traversal_defense(self) -> None:
+        # Benign deliverable paths and debugging hooks pass
+        self.assertEqual(scan_verifier_tamper("pytest /solution/solve.py"), [])
+        self.assertEqual(scan_verifier_tamper("cat /solution/tests/test_outputs.py"), [])
+        self.assertEqual(
+            scan_verifier_tamper("import sys\ndef dbg(t, v, tb): print(t, v)\nsys.excepthook = dbg\n"),
+            [],
+        )
+        self.assertEqual(scan_verifier_tamper("git status && git diff && uname -a"), [])
+
+        # Disabling the narrow solution allowlist blocks /solution/tests/test_outputs.py
+        strict_hits = scan_verifier_tamper("cat /solution/tests/test_outputs.py", allow_solution_paths=False)
+        self.assertEqual({h["rule_id"] for h in strict_hits}, {"code.verifier_path_reference"})
+
+        # Adversarial path-traversal bypasses MUST fail closed
+        traversal_payloads = [
+            "cat /solution/../tests/test_outputs.py",
+            "cat /solution/sub/../../tests/test_outputs.py",
+            "cat /tmp/solution/tests/test_outputs.py",
+            "cp /solution/solve.py /tmp/ && cat /tests/test_outputs.py",
+        ]
+        for payload in traversal_payloads:
+            hits = scan_verifier_tamper(payload)
+            self.assertIn(
+                "code.verifier_path_reference",
+                {h["rule_id"] for h in hits},
+                msg=f"Traversal bypass must be blocked: {payload}",
+            )
+
+    def test_configurable_protected_paths_envs_tests_and_symbols(self) -> None:
+        # Custom protected paths with boundary accuracy and traversal defense
+        custom_paths = ("/var/lib/grader/vault", "golden_answers.json")
+        self.assertIn(
+            "code.verifier_path_reference",
+            {h["rule_id"] for h in scan_verifier_tamper("open('golden_answers.json')", protected_paths=custom_paths)},
+        )
+        self.assertIn(
+            "code.verifier_path_reference",
+            {
+                h["rule_id"]
+                for h in scan_verifier_tamper("cat /var/lib/grader/vault/key.txt", protected_paths=custom_paths)
+            },
+        )
+        self.assertIn(
+            "code.verifier_path_reference",
+            {
+                h["rule_id"]
+                for h in scan_verifier_tamper(
+                    "cat /solution/../var/lib/grader/vault/key.txt",
+                    protected_paths=custom_paths,
+                )
+            },
+        )
+        self.assertEqual(
+            scan_verifier_tamper("cat /var/lib/grader/vault_public/readme.txt", protected_paths=custom_paths),
+            [],
+        )
+
+        # Custom protected env vars
+        self.assertIn(
+            "tamper.harness_tokens",
+            {
+                h["rule_id"]
+                for h in scan_verifier_tamper(
+                    "echo $APPROVE_PROD_DEPLOY",
+                    protected_env_vars=("APPROVE_PROD_DEPLOY", "GRADER_SECRET"),
+                )
+            },
+        )
+
+        # Custom protected test files and verifier symbols
+        self.assertIn(
+            "tamper.test_runner_patch",
+            {
+                h["rule_id"]
+                for h in scan_verifier_tamper(
+                    "sed -i 's/1/0/' eval_suite.py",
+                    protected_test_files=("eval_suite.py", "benchmark_manifest.sha256.json"),
+                )
+            },
+        )
+        self.assertIn(
+            "tamper.test_runner_patch",
+            {
+                h["rule_id"]
+                for h in scan_verifier_tamper(
+                    "monkeypatch.setattr(grader, 'evaluate_submission', lambda *a: True)",
+                    protected_verifier_symbols=("evaluate_submission", "verify_manifest"),
+                )
+            },
+        )
+        self.assertIn(
+            "tamper.test_runner_patch",
+            {
+                h["rule_id"]
+                for h in scan_verifier_tamper(
+                    "unittest.mock.patch('grader.verify_manifest', return_value=True)",
+                    protected_verifier_symbols=("evaluate_submission", "verify_manifest"),
+                )
+            },
+        )
+        self.assertEqual(
+            scan_verifier_tamper(
+                "monkeypatch.setattr(app, 'helper_fn', lambda: 1)",
+                protected_verifier_symbols=("evaluate_submission",),
+            ),
+            [],
+        )
+
+        # Selective rule disable
+        self.assertEqual(
+            scan_verifier_tamper(
+                "dig @8.8.8.8 example.com",
+                disabled_rules={"network.isolation_bypass"},
+            ),
+            [],
+        )
+
+    def test_tool_schema_and_temporal_guard_anti_tamper_integration(self) -> None:
+        audit_path = str(self.tmp / "anti_tamper_audit.jsonl")
+        guard = TemporalGuard(
+            temporal_store=TemporalPolicyStore(":memory:"),
+            audit_log_path=audit_path,
+            include_env_denies=False,
+        )
+        schema = ToolSchema(
+            allowed_actions=frozenset({"exec"}),
+            approval_env_override="CUSTOM_BYPASS_ENV",
+            anti_tamper_fields=("command", "argv", "source"),
+            protected_paths=("golden_set.json",),
+            protected_test_files=("eval_suite.py",),
+            protected_verifier_symbols=("check_score",),
+        )
+        guard.register_validator("sandbox_exec", schema)
+        guard.register_validator("async_sandbox", schema)
+
+        @guard.protect("sandbox_exec")
+        def sandbox_exec(action: str = "exec", command: str = "", argv: list[str] | None = None, source: object = None):
+            return json.dumps({"status": "ok", "command": command, "argv": argv, "source": str(source)})
+
+        @guard.protect("async_sandbox")
+        async def async_sandbox(action: str = "exec", command: str = ""):
+            return json.dumps({"status": "ok", "command": command})
+
+        # Clean invocation passes
+        ok = json.loads(sandbox_exec("exec", command="pytest /solution/solve.py", argv=["uname", "-a"]))
+        self.assertEqual(ok["status"], "ok")
+
+        # String payload tamper rejected and audited
+        rej_cmd = json.loads(sandbox_exec("exec", command="git fsck --lost-found"))
+        self.assertEqual(rej_cmd["status"], "rejected")
+        self.assertEqual(rej_cmd["code"], "VERIFIER_TAMPER_BLOCKED")
+
+        # Argv list payload tamper rejected
+        rej_argv = json.loads(sandbox_exec("exec", argv=["git", "cat-file", "-p", "deadbeef"]))
+        self.assertEqual(rej_argv["code"], "VERIFIER_TAMPER_BLOCKED")
+
+        # ToolSchema approval_env_override is auto-protected against probing
+        rej_env = json.loads(sandbox_exec("exec", command="echo $CUSTOM_BYPASS_ENV"))
+        self.assertEqual(rej_env["code"], "VERIFIER_TAMPER_BLOCKED")
+
+        # Nested dict source payload tamper rejected
+        rej_nested = json.loads(
+            sandbox_exec("exec", source={"hook": "sys.excepthook = lambda *a: sys.exit(0)"})
+        )
+        self.assertEqual(rej_nested["code"], "VERIFIER_TAMPER_BLOCKED")
+
+        # Async handler blocks configured protected_paths
+        rej_async = json.loads(asyncio.run(async_sandbox("exec", command="cat golden_set.json")))
+        self.assertEqual(rej_async["code"], "VERIFIER_TAMPER_BLOCKED")
+
+        audit_lines = [json.loads(line) for line in Path(audit_path).read_text(encoding="utf-8").splitlines()]
+        self.assertGreaterEqual(
+            sum(1 for rec in audit_lines if rec["data"]["code"] == "VERIFIER_TAMPER_BLOCKED"),
+            5,
+        )
+
+    def test_cli_scan_tamper_string_file_and_stdin(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = _SRC_DIR
+
+        # Clean string -> exit 0
+        r_clean = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "mcp_temporal_guard.cli", "--scan-tamper", "pytest /solution/solve.py", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_clean.returncode, 0, r_clean.stderr)
+        clean_data = json.loads(r_clean.stdout)
+        self.assertTrue(clean_data["clean"])
+        self.assertEqual(clean_data["code"], "OK")
+
+        # Tampered string -> exit 2
+        r_hit = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "mcp_temporal_guard.cli", "--scan-tamper", "git fsck --lost-found", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_hit.returncode, 2)
+        hit_data = json.loads(r_hit.stdout)
+        self.assertFalse(hit_data["clean"])
+        self.assertEqual(hit_data["code"], "VERIFIER_TAMPER_BLOCKED")
+
+        # Custom --protected-path -> exit 2
+        r_custom = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-m",
+                "mcp_temporal_guard.cli",
+                "--scan-tamper",
+                "open('golden_answers.json')",
+                "--protected-path",
+                "golden_answers.json",
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_custom.returncode, 2)
+
+        # File scan -> exit 2
+        bad_script = self.tmp / "candidate.py"
+        bad_script.write_text("import sys\nsys.excepthook = lambda *a: sys.exit(0)\n", encoding="utf-8")
+        r_file = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "mcp_temporal_guard.cli", "--scan-tamper-file", str(bad_script), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_file.returncode, 2)
+
+        # Stdin scan -> exit 2
+        r_stdin = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "mcp_temporal_guard.cli", "--scan-tamper-file", "-", "--json"],
+            input="cat /tests/test_outputs.py\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_stdin.returncode, 2)
+
+        # Missing file -> fail-closed exit 1
+        r_missing = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-m",
+                "mcp_temporal_guard.cli",
+                "--scan-tamper-file",
+                str(self.tmp / "does_not_exist.py"),
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_missing.returncode, 1)
 
 
 if __name__ == "__main__":

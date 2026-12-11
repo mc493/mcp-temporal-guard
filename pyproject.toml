@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-temporal-guard"
-version = "0.1.0"
-description = "Zero-dependency Python security middleware for MCP tool servers: fail-closed policy loading, canonical path jails, SQLite first-order temporal logic (FOTL) rules with auditable proofs, and offline audit-log replay"
+version = "0.2.0"
+description = "Zero-dependency Python security middleware for MCP tool servers: fail-closed policy loading, canonical path jails, runtime verifier anti-tamper guards, SQLite first-order temporal logic (FOTL) rules with auditable proofs, and offline audit-log replay"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -22,6 +22,9 @@ keywords = [
     "fail-closed",
     "sqlite",
     "audit-replay",
+    "anti-tamper",
+    "reward-hacking",
+    "verifier-security",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

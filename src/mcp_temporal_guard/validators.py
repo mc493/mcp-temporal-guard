@@ -13,6 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Deque, Dict, Mapping, Optional, Pattern, Sequence, Tuple
 
+from mcp_temporal_guard.anti_tamper import (
+    DEFAULT_ALLOWED_PATH_PREFIXES,
+    assert_no_verifier_tamper,
+    extract_scannable_texts,
+)
 from mcp_temporal_guard.errors import TemporalGuardError
 
 
@@ -100,6 +105,15 @@ class ToolSchema:
     max_lengths: Mapping[str, int] = field(default_factory=dict)
     regex_fields: Mapping[str, Pattern[str]] = field(default_factory=dict)
     required_fields: Tuple[str, ...] = ()
+    anti_tamper_fields: Tuple[str, ...] = ()
+    allow_solution_paths: bool = True
+    allowed_solution_prefixes: Tuple[str, ...] = DEFAULT_ALLOWED_PATH_PREFIXES
+    protected_paths: Tuple[str, ...] = ()
+    protected_env_vars: Tuple[str, ...] = ()
+    protected_test_files: Tuple[str, ...] = ()
+    protected_verifier_symbols: Tuple[str, ...] = ()
+    include_default_protected_env_vars: bool = True
+    disabled_anti_tamper_rules: frozenset[str] = frozenset()
 
     def validate(self, bound_args: Mapping[str, Any]) -> None:
         """Validates bound tool arguments against all declared schema constraints."""
@@ -187,6 +201,28 @@ class ToolSchema:
                     "INVALID_PATH_EXT",
                     f"{field_name} must use an allowed extension: {sorted(exts)}",
                 )
+
+        if self.anti_tamper_fields:
+            effective_env_vars: Tuple[str, ...] = self.protected_env_vars
+            if self.approval_env_override:
+                effective_env_vars = (*effective_env_vars, self.approval_env_override)
+            for field_name in self.anti_tamper_fields:
+                raw_val = bound_args.get(field_name)
+                if raw_val is None:
+                    continue
+                for fragment in extract_scannable_texts(raw_val):
+                    assert_no_verifier_tamper(
+                        fragment,
+                        context=field_name,
+                        allow_solution_paths=self.allow_solution_paths,
+                        allowed_path_prefixes=self.allowed_solution_prefixes,
+                        protected_paths=self.protected_paths,
+                        protected_env_vars=effective_env_vars,
+                        protected_test_files=self.protected_test_files,
+                        protected_verifier_symbols=self.protected_verifier_symbols,
+                        include_default_env_vars=self.include_default_protected_env_vars,
+                        disabled_rules=self.disabled_anti_tamper_rules,
+                    )
 
 
 class SlidingWindowRateLimiter:

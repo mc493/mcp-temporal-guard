@@ -42,3 +42,4 @@ jobs:
           pytest
           mcp-temporal-guard --validate-policy examples/policy.deploy-safety.json
           mcp-temporal-guard --replay-policy examples/policy.candidate-strict.json --baseline examples/policy.deploy-safety.json --log examples/sample_audit.jsonl
+          mcp-temporal-guard --scan-tamper "pytest /solution/solve.py" --json
